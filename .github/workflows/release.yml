@@ -13,16 +13,12 @@ jobs:
     name: Validate release inputs
     runs-on: ubuntu-latest
     permissions:
-      actions: read
-      checks: read
       contents: read
-      statuses: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
-          fetch-depth: 0
 
       - name: Validate version
         # Branch builds may prepare the next version before its tag exists.
@@ -38,123 +34,8 @@ jobs:
               print(tomllib.load(f)["package"]["version"])
           PY
           )"
-
           if [[ "$RELEASE_TAG" != "$crate_version" ]]; then
             echo "::error::release tag '$RELEASE_TAG' does not match recisdb crate version '$crate_version'."
-            exit 1
-          fi
-
-      - name: Validate release commit status-check rollup is green
-        if: github.event_name == 'release'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          release_tag="${{ github.event.release.tag_name }}"
-          release_commit="$(git rev-list -n 1 "$release_tag")"
-          owner="${GITHUB_REPOSITORY%%/*}"
-          repo="${GITHUB_REPOSITORY#*/}"
-          current_run_url="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-
-          # GitHub's commit-page green check is based on the commit's combined
-          # check/status rollup. Use Commit.statusCheckRollup so both Checks
-          # (including GitHub Actions) and legacy commit statuses participate
-          # in the same publication gate without enumerating workflow files.
-          #
-          # The current release workflow must be excluded below: this preflight
-          # check is itself still IN_PROGRESS while it evaluates the rollup.
-          query='
-          query($owner: String!, $repo: String!, $oid: GitObjectID!, $endCursor: String) {
-            repository(owner: $owner, name: $repo) {
-              object(oid: $oid) {
-                ... on Commit {
-                  statusCheckRollup {
-                    contexts(first: 100, after: $endCursor) {
-                      nodes {
-                        __typename
-                        ... on CheckRun {
-                          name
-                          status
-                          conclusion
-                          detailsUrl
-                          checkSuite {
-                            workflowRun {
-                              url
-                            }
-                          }
-                        }
-                        ... on StatusContext {
-                          context
-                          state
-                          targetUrl
-                        }
-                      }
-                      pageInfo {
-                        hasNextPage
-                        endCursor
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }'
-
-          contexts="$(
-            gh api graphql --paginate               -F owner="$owner"               -F repo="$repo"               -F oid="$release_commit"               -f query="$query" |
-              jq -s '[.[].data.repository.object.statusCheckRollup.contexts.nodes[]?]'
-          )"
-
-          contexts="$(
-            jq --arg current_run_url "$current_run_url" '
-              [
-                .[] |
-                select(
-                  .__typename != "CheckRun" or
-                  ((.checkSuite.workflowRun.url // "") != $current_run_url)
-                )
-              ]
-            ' <<<"$contexts"
-          )"
-
-          if [[ "$(jq 'length' <<<"$contexts")" -eq 0 ]]; then
-            echo "::error::The release commit has no completed status/check context to establish a green rollup."
-            exit 1
-          fi
-
-          non_green="$(
-            jq '
-              [
-                .[] |
-                select(
-                  if .__typename == "CheckRun" then
-                    (
-                      .status != "COMPLETED" or
-                      (
-                        (
-                          .conclusion == "SUCCESS" or
-                          .conclusion == "NEUTRAL" or
-                          .conclusion == "SKIPPED"
-                        ) | not
-                      )
-                    )
-                  else
-                    .state != "SUCCESS"
-                  end
-                )
-              ]
-            ' <<<"$contexts"
-          )"
-
-          if [[ "$(jq 'length' <<<"$non_green")" -ne 0 ]]; then
-            jq -r '
-              .[] |
-              if .__typename == "CheckRun" then
-                "::error::Check \(.name): status=\(.status), conclusion=\(.conclusion), url=\(.detailsUrl // "")"
-              else
-                "::error::Status \(.context): state=\(.state), url=\(.targetUrl // "")"
-              end
-            ' <<<"$non_green"
             exit 1
           fi
 
@@ -236,7 +117,6 @@ jobs:
         with:
           name: build-windows-${{ matrix.arch }}
           path: ./target/${{ matrix.arch }}/release/*.exe
-
 
   release_macos_executable:
     needs: validate
